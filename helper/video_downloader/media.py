@@ -234,6 +234,16 @@ def remux_packets(source: Path, target: Path, cancelled=lambda: False) -> int:
                 continue
             if packet.dts is None:
                 raise MediaError("invalid_timestamps", "The video's decode timestamps could not be prepared safely. No opening frames were discarded.")
+            # FFmpeg 9.1 can store the AAC tail trim in the MP4 edit list.
+            # Older PyAV builds expose the full last packet without its discard
+            # padding. Preserve the track end without changing encoded samples.
+            stream = packet.stream
+            if (stream.codec_context.name == "aac" and packet.pts is not None and packet.duration
+                    and stream.start_time is not None and stream.duration is not None
+                    and packet.time_base == stream.time_base):
+                remaining = stream.start_time + stream.duration - packet.pts
+                if 0 < remaining < packet.duration:
+                    packet.duration = remaining
             original = packet
             data, count = scrub_packet(bytes(packet), packet.stream.codec_context.name, lengths[packet.stream.index])
             removed += count

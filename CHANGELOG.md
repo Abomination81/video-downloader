@@ -1,6 +1,8 @@
 # Changelog
 
-## 0.13.12 — Download and navigation reliability, 2026-12-11
+## 0.13.13 — Download and navigation reliability, 2026-12-11
+
+- Preserve the exact end of AAC audio when cleaning MP4 files with FFmpeg 9.1.
 
 - Reconnect after an unresponsive helper. Reuse the original request ID when a start reply gets lost and check Chrome’s existing transfer before retrying a save.
 - Keep active jobs through long gaps between heartbeats. A crashed format check now stops polling. Resolve cancellation and file verification in order, and close superseded local transfer servers.
