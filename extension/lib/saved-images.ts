@@ -2,8 +2,27 @@ import { z } from 'zod';
 import { HelperError, native } from './native';
 import { defaults, jobSchema, settingsSchema } from './schema';
 
-const pendingSchema = z.array(z.object({ id: z.number().int().nonnegative(), requestId: z.string().uuid(), jobId: z.string().regex(/^[a-f0-9]{32}$/).optional() }).strict()).max(500);
+const downloadId = z.number().int().nonnegative();
+const jobId = z.string().regex(/^[a-f0-9]{32}$/);
+const entrySchema = z.object({ id: downloadId, requestId: z.string().uuid(), jobId: jobId.optional() }).strict();
 const KEY = 'savedImagesToClean', SEEN = 'cleanedImageDownloads', ALARM = 'clean-saved-images';
+
+function readQueue(data: Record<string, unknown>) {
+  const entries = new Map<number, z.infer<typeof entrySchema>>();
+  const pending = data[KEY];
+  for (const raw of Array.isArray(pending) ? pending : []) {
+    const item = entrySchema.safeParse(raw);
+    if (item.success && (!entries.has(item.data.id) || item.data.jobId)) entries.set(item.data.id, item.data);
+  }
+  const history = data[SEEN];
+  const seen: number[] = Array.isArray(history) ? history.filter(id => downloadId.safeParse(id).success).slice(-500) : [];
+  return { pending: [...entries.values()], seen };
+}
+
+function eligible(item?: chrome.downloads.DownloadItem) {
+  return item && item.state === 'complete' && item.byExtensionId !== chrome.runtime.id &&
+    (/^image\//i.test(item.mime) || /\.(?:jpe?g|png|webp|gif|tiff?|avif|heic|heif|jxl|svg)$/i.test(item.filename));
+}
 
 export class SavedImages {
   private queue: Promise<unknown> = Promise.resolve();
@@ -25,9 +44,8 @@ export class SavedImages {
       const data = await chrome.storage.local.get(['settings', KEY, SEEN]);
       if (!settingsSchema.parse({ ...defaults, ...(data.settings as object ?? {}) }).cleanImages) return;
       const [item] = await chrome.downloads.search({ id });
-      if (!item || item.state !== 'complete' || item.byExtensionId === chrome.runtime.id || !(/^image\//i.test(item.mime) || /\.(?:jpe?g|png|webp|gif|tiff?|avif|heic|heif|jxl|svg)$/i.test(item.filename))) return;
-      const pending = pendingSchema.parse(data[KEY] ?? []);
-      const seen = z.array(z.number().int()).parse(data[SEEN] ?? []);
+      if (!eligible(item)) return;
+      const {pending, seen} = readQueue(data);
       if (pending.some((r) => r.id === id) || seen.includes(id)) return;
       pending.push({ id, requestId: crypto.randomUUID() });
       await chrome.storage.local.set({ [KEY]: pending });
@@ -37,23 +55,26 @@ export class SavedImages {
   wake() {
     return this.serial(async () => {
       clearTimeout(this.timer);
-      const data = await chrome.storage.local.get([KEY, SEEN]);
-      const pending = pendingSchema.parse(data[KEY] ?? []);
+      const data = await chrome.storage.local.get([KEY, SEEN, 'settings']);
+      const {pending, seen} = readQueue(data);
       if (!pending.length) { await chrome.alarms.clear(ALARM); return; }
       await chrome.alarms.create(ALARM, { periodInMinutes: 0.5 });
-      const seen = z.array(z.number().int()).parse(data[SEEN] ?? []);
-      const jobs = z.object({ jobs: z.array(jobSchema) }).parse(await native('jobs')).jobs;
+      const enabled = settingsSchema.parse({ ...defaults, ...(data.settings as object ?? {}) }).cleanImages;
+      const jobs = pending.some(item => item.jobId) ? z.object({ jobs: z.array(jobSchema) }).parse(await native('jobs')).jobs : [];
       const remaining: typeof pending = [];
+      let full = false;
       for (const item of pending) {
         if (!item.jobId) {
+          if (!enabled || seen.includes(item.id)) { seen.push(item.id); continue; }
+          if (full) { remaining.push(item); continue; }
           const [download] = await chrome.downloads.search({ id: item.id });
-          if (!download || download.state !== 'complete') { seen.push(item.id); continue; }
+          if (!download || !eligible(download)) { seen.push(item.id); continue; }
           try {
-            const result = z.object({ jobId: z.string() }).parse(await native('clean-image', { requestId: item.requestId, path: download.filename }));
+            const result = z.object({ jobId }).parse(await native('clean-image', { requestId: item.requestId, path: download.filename }));
             item.jobId = result.jobId;
             await chrome.storage.local.set({ [KEY]: pending });
           } catch (error) {
-            if (error instanceof HelperError && error.code === 'queue_full') { remaining.push(item); continue; }
+            if (error instanceof HelperError && error.code === 'queue_full') { full = true; remaining.push(item); continue; }
             throw error;
           }
           remaining.push(item);

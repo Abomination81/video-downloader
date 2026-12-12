@@ -120,7 +120,7 @@ class Jobs(Request):
 
 
 class JobAction(Request):
-    type: Literal["cancel", "reveal", "prepare"]
+    type: Literal["cancel", "reveal", "prepare", "pause-save"]
     jobId: str = Field(pattern=r"^[0-9a-f]{32}$")
 
 

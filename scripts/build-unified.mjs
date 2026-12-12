@@ -38,12 +38,70 @@ await write('integration/migrate.js', `export async function migrate() {
   await chrome.storage.local.set({ unifiedEngineV1: true });
 }\n`);
 await replace('js/background.js', "const isFullyInitialized = start().then", "const isFullyInitialized = migrate().then(() => start()).then");
-await write('js/background.js', "import { migrate } from '../integration/migrate.js';\n" + await read('js/background.js'));
+await write('js/background.js', `import { migrate } from '../integration/migrate.js';
+import { isTrustedProtectionRequest } from '../integration/protection-sender.js';
+` + await read('js/background.js'));
 await replace('js/background.js', "if ( request.what.includes(':') ) { return; }", "if ( sender.id !== runtime.id || typeof request?.what !== 'string' || request.what.includes(':') ) { return; }");
 await replace('js/utils.js', "? '<all_urls>' :", "? '*://*/*' :");
 await replace('js/background.js',
   "const isTrustedOrigin = sender?.origin === undefined ||\n        sender.origin.toLowerCase() === UBOL_ORIGIN;",
-  "const isTrustedOrigin = sender === undefined || sender.id === runtime.id && ['dashboard.html','protection-popup.html','matched-rules.html','report.html','strictblock.html','picker-ui.html','unpicker-ui.html','zapper-ui.html'].some(path => sender.url?.split(/[?#]/)[0] === runtime.getURL(path));");
+  "const isTrustedOrigin = isTrustedProtectionRequest(request, sender);");
+// Serialize the whole read/modify/write and rules refresh across warning tabs.
+await replace('js/ruleset-manager.js', 'async function excludeFromStrictBlock(hostname, permanent) {',
+  `let pendingApprovals = Promise.resolve();
+function excludeFromStrictBlock(hostname, permanent) {
+    pendingApprovals = pendingApprovals.then(() => approveSite(hostname, permanent))
+        .catch(() => ({ error: true }));
+    return pendingApprovals;
+}
+
+async function approveSite(hostname, permanent) {`);
+await replace('js/ruleset-manager.js',
+  "    await writeFn('excludedStrictBlockHostnames', Array.from(hostnames));\n    return updateSessionRules();",
+  `    const key = 'excludedStrictBlockHostnames';
+    await writeFn(key, Array.from(hostnames));
+    let result;
+    try {
+        result = await updateSessionRules();
+        return result;
+    } finally {
+        if ( !result || result.error ) {
+            await writeFn(key, previous);
+        }
+    }`);
+await replace('js/ruleset-manager.js',
+  "    const hostnames = new Set(await readFn('excludedStrictBlockHostnames'));",
+  "    const previous = await readFn('excludedStrictBlockHostnames') ?? [];\n    const hostnames = new Set(previous);");
+await replace('strictblock.html', '<div id="actionContainer">',
+  '<p id="proceedError" role="alert" hidden>Couldn’t apply your choice. Please try again.</p>\n    <div id="actionContainer">');
+await replace('js/strictblock.js', "    await sendMessage({\n        what: 'excludeFromStrictBlock',",
+  `    qs$('#proceed').disabled = true;
+    qs$('#proceedError').hidden = true;
+    const result = await sendMessage({
+        what: 'excludeFromStrictBlock',`);
+await replace('js/strictblock.js', '    window.location.replace(toURL.href);',
+  `    if ( !result || result.error ) {
+        qs$('#proceed').disabled = false;
+        qs$('#proceedError').hidden = false;
+        return;
+    }
+    window.location.replace(toURL.href);`);
+await replace('js/strictblock.js', "dom.on('#proceed', 'click', ( ) => { proceed(); });",
+  "dom.on('#proceed', 'click', ev => { if ( ev.isTrusted ) { proceed(); } });");
+// This isolated script can also match normal top-level links. Don't close
+// an approved destination just after Proceed (or on its next visit).
+await replace('js/scripting/prevent-popup.js', '    self.close();',
+  `    const key = 'excludedStrictBlockHostnames';
+    const host = location.hostname;
+    Promise.allSettled([
+        chrome.storage.session?.get(key),
+        chrome.storage.local.get(key),
+    ]).then(results => {
+        const approved = results.some(({ value }) =>
+            Array.isArray(value?.[key]) && value[key].includes(host)
+        );
+        if ( !approved ) { self.close(); }
+    });`);
 // The main tool owns the toolbar badge/icon. Filtering never changes its identity.
 await write('js/action.js', '// Integration owns the toolbar icon.\nexport function toggleToolbarIcon() {}\nexport async function registerToolbarIconToggler() {}\n');
 await write('js/ext-offscreen.js', `import { acquireOffscreen } from '../integration/offscreen.js';

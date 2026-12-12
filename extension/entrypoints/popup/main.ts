@@ -1,13 +1,16 @@
 import { z } from 'zod';
 import { isExemptHost } from '../../lib/site-exceptions';
+import { HelperError } from '../../lib/native';
 import { automaticChoice } from '../../lib/detection';
 import { candidateSchema, formatsSchema, intentSchema, type Candidate, type DownloadIntent, type DownloadOptions, type FormatOption } from '../../lib/schema';
-import { el, loadJobs, node, notice, request } from '../../lib/ui';
+import { el, jobStatus, loadJobs, node, notice, request } from '../../lib/ui';
 import {adblockControls} from '../../lib/adblock-ui';
 import { browsingPolicySchema, browsingSchema } from '../../lib/browsing-policy';
 
 let tabId: number | undefined;
 let poll: ReturnType<typeof setTimeout>;
+let refreshing = false;
+let startedJob: string | undefined;
 let formatPoll: ReturnType<typeof setTimeout>;
 let pendingCandidates: Candidate[] | undefined;
 let pendingIntent: DownloadIntent = 'video';
@@ -17,10 +20,14 @@ let formats: FormatOption[] = [];
 let checking = false;
 
 async function start(candidate: Candidate, options: DownloadOptions = {}) {
-  await request({ type: 'start', requestId: crypto.randomUUID(), candidate, options });
+  const result = await request<{ jobId: string }>({ type: 'start', requestId: crypto.randomUUID(), candidate, options });
+  startedJob = result.jobId;
+  el('#notice').hidden = true;
+  el('#download-status').textContent = 'Starting download…';
+  el('#download-status').hidden = false;
   pendingCandidates = undefined; picker = undefined;
   clearTimeout(formatPoll);
-  el('#choices').hidden = true; el('#format-picker').hidden = true;
+  el('#choices').hidden = true; el('#format-picker').hidden = true; el('#saved-source').hidden = true;
   await refresh();
 }
 async function choose(candidate: Candidate, intent: DownloadIntent) {
@@ -28,6 +35,12 @@ async function choose(candidate: Candidate, intent: DownloadIntent) {
   return start(candidate, { assetType: intent });
 }
 function choices(candidates: Candidate[], intent: DownloadIntent) {
+  if (!candidates.length) {
+    pendingCandidates = undefined;
+    el('#choices').hidden = true;
+    notice('No videos found yet. Start playing the video, then try again.');
+    return;
+  }
   pendingCandidates = candidates;
   pendingIntent = intent;
   el('#choices').hidden = false;
@@ -42,10 +55,41 @@ function choices(candidates: Candidate[], intent: DownloadIntent) {
     row.append(button); target.append(row);
   }
 }
+let reconnectHelper = false;
+async function checkHelper() {
+  let ready = false;
+  const label = el('#helper-status');
+  try {
+    const status = z.object({ ready: z.boolean() }).parse(await request({ type: 'ping' }));
+    ready = status.ready;
+    reconnectHelper = false;
+    label.textContent = ready ? 'Ready · Downloads continue after you leave.' : 'Run the installer to finish setup.';
+  } catch (error) {
+    reconnectHelper = true;
+    label.textContent = (error as Error).message;
+  }
+  label.dataset.ready = String(ready);
+  for (const id of ['download', 'choose-format', 'download-mp3']) {
+    const button = el<HTMLButtonElement>('#' + id);
+    if (!button.hasAttribute('aria-busy')) button.disabled = !ready;
+  }
+}
 async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
   clearTimeout(poll);
-  try { await loadJobs(el('#jobs')); }
+  try {
+    const jobs = await loadJobs(el('#jobs'));
+    if (reconnectHelper) await checkHelper();
+    const latest = startedJob ? jobs.find((job) => job.id === startedJob) : jobs[0];
+    const status = el('#download-status');
+    if (latest && (startedJob || !['done', 'cancelled', 'error', 'interrupted'].includes(latest.state))) {
+      status.textContent = latest.error || jobStatus(latest);
+      status.hidden = false;
+    } else status.hidden = true;
+  }
   catch (error) { el('#jobs').replaceChildren(node('p', (error as Error).message, 'empty')); }
+  refreshing = false;
   poll = setTimeout(refresh, 1500);
 }
 function formatLabel(option: FormatOption) {
@@ -59,7 +103,7 @@ function renderFormats() {
   const select = el<HTMLSelectElement>('#source-format'); select.replaceChildren(new Option(audio ? 'Best available audio (default)' : 'Highest quality available (default)', ''));
   for (const option of formats.filter(f => f.kind === (audio ? 'audio' : 'video'))) select.add(new Option(formatLabel(option), option.id));
   select.value = picker.choice;
-  if (select.selectedIndex < 0) { select.value = ''; picker.choice = ''; }
+  if (!checking && select.selectedIndex < 0) { select.value = ''; picker.choice = ''; }
   select.disabled = checking;
   el('#mp3-quality').hidden = !audio;
   el('#format-note').textContent = audio ? 'MP3 conversion is lossy. Existing MP3 audio is preserved when possible. Tags, artwork, and chapters are removed; playback headers remain.' : picker.profile === 'compatible' ? 'H.264/AAC MP4. Selected resolution and frame rate are preserved; conversion happens only when needed. Source size may differ from the final file.' : 'MP4 with the source codecs preserved. Some source codecs cannot be stored in MP4 or uploaded to every service.';
@@ -67,7 +111,7 @@ function renderFormats() {
   el<HTMLButtonElement>('#format-download').disabled = checking;
 }
 async function savePicker() { if (picker) await chrome.storage.session.set({ formatPicker: picker }); }
-async function checkFormats() {
+async function checkFormats(failures = 0) {
   clearTimeout(formatPoll);
   const current = picker;
   if (!current) return;
@@ -77,11 +121,15 @@ async function checkFormats() {
     formats = result.options; checking = result.state !== 'done';
     el('#format-status').textContent = checking ? 'Checking the source formats… You can close and reopen this menu.' : `${formats.filter(f => f.kind === 'video').length} video · ${formats.filter(f => f.kind === 'audio').length} audio options`;
     renderFormats();
-    if (checking) formatPoll = setTimeout(checkFormats, 1200);
+    if (checking) formatPoll = setTimeout(() => void checkFormats(), 1200);
   } catch (error) {
     if (picker !== current) return;
     checking = true; renderFormats();
-    el('#format-status').textContent = (error as Error).message;
+    const transient = error instanceof HelperError && ['helper_timeout', 'helper_missing'].includes(error.code);
+    if (transient && failures < 3) {
+      el('#format-status').textContent = 'Reconnecting to the helper…';
+      formatPoll = setTimeout(() => void checkFormats(failures + 1), 1200 * 2 ** failures);
+    } else el('#format-status').textContent = (error as Error).message + ' Choose Refresh formats to try again.';
   }
 }
 function showPicker() {
@@ -95,7 +143,10 @@ function showPicker() {
 }
 async function openPicker(candidate: Candidate) {
   const old = picker;
-  if (old) await request({ type: 'cancel', jobId: old.probeId });
+  if (old) {
+    try { await request({ type: 'cancel', jobId: old.probeId }); }
+    catch (error) { if (!(error instanceof HelperError && error.code === 'job_missing')) throw error; }
+  }
   const result = z.object({ jobId: z.string() }).parse(await request({ type: 'inspect', requestId: crypto.randomUUID(), candidate }));
   picker = { candidate, probeId: result.jobId, at: Date.now(), profile: 'compatible', choice: '', bitrate: 320 };
   showPicker();
@@ -136,18 +187,29 @@ el<HTMLButtonElement>('#format-download').onclick = async () => {
   } catch (error) { notice((error as Error).message); }
   finally { button.disabled = checking; }
 };
-el<HTMLButtonElement>('#close-formats').onclick = async () => {
+function showSavedSource(title: string) {
+  el('#saved-source-label').textContent = title;
+  el('#saved-source').hidden = false;
+}
+async function clearSelection() {
   const previous = picker; picker = undefined; clearTimeout(formatPoll);
-  el('#format-picker').hidden = true;
+  el('#format-picker').hidden = true; el('#choices').hidden = true; el('#saved-source').hidden = true;
   await chrome.storage.session.remove(['formatPicker', 'choices']); pendingCandidates = undefined;
-  if (previous) try { await request({ type: 'cancel', jobId: previous.probeId }); } catch (error) { notice((error as Error).message); }
+  if (previous) try { await request({ type: 'cancel', jobId: previous.probeId }); } catch (error) {
+    if (!(error instanceof HelperError && error.code === 'job_missing')) notice((error as Error).message);
+  }
+}
+el<HTMLButtonElement>('#close-formats').onclick = clearSelection;
+el<HTMLButtonElement>('#use-current-tab').onclick = async () => {
+  el('#notice').hidden = true;
+  await clearSelection();
 };
 el<HTMLButtonElement>('#refresh-formats').onclick = async () => {
   const candidate = picker?.candidate; if (!candidate) return;
   const button = el<HTMLButtonElement>('#refresh-formats'); button.disabled = true;
   try { await openPicker(candidate); } catch (error) { notice((error as Error).message); } finally { button.disabled = false; }
 };
-el<HTMLButtonElement>('#clear').onclick = async () => { try { await request({ type: 'clear' }); await refresh(); } catch (error) { notice((error as Error).message); } };
+el<HTMLButtonElement>('#clear').onclick = async () => { try { await request({ type: 'clear' }); startedJob = undefined; await refresh(); } catch (error) { notice((error as Error).message); } };
 el<HTMLButtonElement>('#copy-clean-link').onclick = async () => {
   const button = el<HTMLButtonElement>('#copy-clean-link'); button.disabled = true;
   try {
@@ -209,19 +271,24 @@ async function init() {
   if (state.lastError && typeof (state.lastError as { message?: unknown }).message === 'string') notice((state.lastError as { message: string }).message);
   const savedPicker = pickerSchema.safeParse(state.formatPicker);
   const pending = z.object({ tabId: z.number(), at: z.number(), candidates: z.array(candidateSchema), intent: intentSchema.default('video') }).safeParse(state.choices);
-  if (savedPicker.success && Date.now() - savedPicker.data.at < 15 * 60 * 1000) { picker = savedPicker.data; showPicker(); }
+  if (savedPicker.success && Date.now() - savedPicker.data.at < 15 * 60 * 1000) {
+    picker = savedPicker.data;
+    showSavedSource('Using your saved video: ' + picker.candidate.title);
+    showPicker();
+  }
   else if (pending.success && Date.now() - pending.data.at < 5 * 60 * 1000) {
     pendingCandidates = pending.data.candidates;
-    if (pending.data.intent === 'formats' && pendingCandidates.length === 1) await openPicker(pendingCandidates[0]!);
-    else choices(pendingCandidates, pending.data.intent);
+    showSavedSource(pendingCandidates.length === 1 ? 'Using your saved video: ' + pendingCandidates[0]!.title : 'Using your saved video selection.');
     if (pending.data.tabId !== tabId) notice('Your video selection is from another tab. Choose the original video below, even if the site opened a popup.');
+    if (pending.data.intent === 'formats' && pendingCandidates.length === 1) {
+      try { await openPicker(pendingCandidates[0]!); }
+      catch (error) {
+        choices(pendingCandidates, 'formats');
+        notice((error as Error).message);
+      }
+    } else choices(pendingCandidates, pending.data.intent);
   }
-  try {
-    const status = z.object({ ready: z.boolean() }).parse(await request({ type: 'ping' }));
-    el('#helper-status').textContent = status.ready ? 'Ready · Downloads continue after you leave.' : 'Run the installer to finish setup.';
-    el('#helper-status').dataset.ready = String(status.ready);
-    for (const id of ['download', 'choose-format', 'download-mp3']) el<HTMLButtonElement>(`#${id}`).disabled = !status.ready;
-  } catch (error) { el('#helper-status').textContent = (error as Error).message; for (const id of ['download', 'choose-format', 'download-mp3']) el<HTMLButtonElement>(`#${id}`).disabled = true; }
+  await checkHelper();
   await refresh();
 }
 async function featureStatus() {

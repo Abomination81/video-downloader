@@ -154,6 +154,39 @@ try {
   await ui.locator('#compatible-video').check();
   await ui.setViewportSize({ width: 1000, height: 900 });
   await worker.evaluate(() => chrome.contextMenus.update('download-video', { title: 'Download video' }));
+  // Simulate an X feed with nested players, duplicate action links and a
+  // separate post. The timestamp identifies which post owns each player.
+  const timeline = await context.newPage();
+  await timeline.route('https://x.com/home', (route) => route.fulfill({
+    contentType: 'text/html',
+    body: ['123', '456'].map(id => `<article><a href="/author/status/${id}"><time>Today</time></a>
+      <a href="/author/status/${id}/analytics">Views</a>
+      <div><div><div><div><div><div><video title="Post ${id}"></video></div></div></div></div></div></div></article>`).join(''),
+  }));
+  await timeline.goto('https://x.com/home');
+  const feedTab = await worker.evaluate(async () => (await chrome.tabs.query({ url: 'https://x.com/home' }))[0]?.id);
+  const feed = await rpc({ type: 'find', tabId: feedTab });
+  assert.deepEqual(feed.result.candidates.map(c => c.sources[0].url).sort(), ['https://x.com/author/status/123', 'https://x.com/author/status/456']);
+  await timeline.close();
+  console.log('PASS X timeline: each video uses the permalink of its own post');
+  const mixed = await context.newPage();
+  await mixed.goto(`http://127.0.0.1:${port}/blocked`);
+  const mixedId = await worker.evaluate(async address => (await chrome.tabs.query({url:address}))[0].id,mixed.url());
+  await mixed.evaluate(async () => {
+    const image = document.createElement('img');
+    image.setAttribute('data-original','https://example.org/'+'a'.repeat(17000));
+    document.body.append(image);
+    const inline = document.createElement('video');
+    inline.hidden=true;
+    inline.preload='none';
+    inline.src='data:video/mp4;base64,'+'A'.repeat(20000);
+    document.body.append(inline);
+    await fetch('/opaque-manifest?signature=unrelated');
+  });
+  const selected = await rpc({type:'find',tabId:mixedId});
+  assert.equal(selected.result.candidates[0].sources[0].url,`http://127.0.0.1:${port}/source.mp4`);
+  await mixed.close();
+  console.log('PASS An oversized inline preview and unrelated playlist do not displace a direct video');
   const cases = [];
   const blockedEmpty = await context.newPage();
   await blockedEmpty.goto(`http://127.0.0.1:${port}/blocked-empty`);

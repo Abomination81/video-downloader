@@ -96,6 +96,8 @@ The combined extension is GPL-3.0-or-later. Complete corresponding source and no
 
 - Play the video, then right-click and select **Download video**. This still defaults to the highest available compatible MP4.
 - Choose **Download audio** for MP3 audio, or **Choose format** in the toolbar popup to inspect source formats. Both are available in the toolbar popup too. The picker can save compatible MP4, original-codec MP4, or MP3, with optional 128/192/256/320 kbps MP3 quality. Choices apply only to that download.
+- The popup shows when it is using a saved video selection. Choose **Use current tab** to switch back to the page you are viewing.
+- If Chrome loses track of a download, open **Downloads** in the popup or Settings and choose **Save prepared file**. If Chrome reports a save failure, choose **Save file again** once the problem is resolved. The helper keeps the prepared copy for up to seven days.
 - The picker resumes if you close and reopen the popup. Its source format choices expire after 15 minutes; use **Refresh formats** if needed. An explicit format that disappears fails with a refresh prompt instead of silently substituting another rendition.
 - **Restore right-click menus** is enabled by default, including on sites that disable the menu. You can disable it in Settings to use a site's custom context menu.
 - Transparent overlays, cross-origin frames, and closed shadow roots are included in discovery.

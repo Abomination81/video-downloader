@@ -32,6 +32,19 @@ def test_existing_h264_aac_is_never_reencoded(media_files, tmp_path):
     assert path == source and not converted and not target.exists()
 
 
+def test_full_range_h264_stays_full_range_and_passes_verification(tmp_path):
+    source = tmp_path / 'full-range.mp4'
+    encode('-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=24', '-t', '1',
+           '-c:v', 'libx264', '-pix_fmt', 'yuvj420p', '-color_range', 'pc', source)
+    prepared, converted = prepare(source, tmp_path / 'converted.mp4')
+    assert not converted
+    output = tmp_path / 'clean.mp4'
+    sanitize(prepared, output)
+    video = probe(output)['streams'][0]
+    assert video['color_range'] == 'pc'
+    assert video['nb_frames'] == '24'
+
+
 def test_av1_opus_becomes_h264_aac_and_is_cleaned(media_files, tmp_path):
     source = tmp_path/'av1-opus.mkv'
     encode('-i', media_files/'av1.mkv', '-i', media_files/'source.mp4', '-map', '0:v:0', '-map', '1:a:0', '-c:v', 'copy', '-c:a', 'libopus', '-shortest', source)

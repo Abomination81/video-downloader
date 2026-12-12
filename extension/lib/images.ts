@@ -23,7 +23,8 @@ export function srcset(value: string, base: string, naturalWidth: number): { url
     if (descriptor && !match) continue;
     try {
       const resolved = new URL(url, base).href;
-      if (isHttp(resolved) && resolved.length <= 16384) result.push({ url: resolved, score: match ? Number(match[1]) * (match[2] === 'x' ? Math.max(1, naturalWidth) : 1) : Math.max(1, naturalWidth) });
+      const score = match ? Number(match[1]) * (match[2] === 'x' ? Math.max(1, naturalWidth) : 1) : Math.max(1, naturalWidth);
+      if (isHttp(resolved) && Number.isFinite(score)) result.push({ url: resolved, score });
     } catch { /* An invalid alternative is not a download source. */ }
   }
   return result;

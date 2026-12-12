@@ -8,7 +8,10 @@ from .media import MediaError, frame_side_data, probe, run
 
 
 def compatible_video(video):
-    return (video.get('codec_name') == 'h264' and video.get('pix_fmt') == 'yuv420p'
+    # FFprobe also calls 8-bit 4:2:0 yuvj420p when the stream signals full range.
+    pixel_format = video.get('pix_fmt')
+    full_range = pixel_format == 'yuvj420p' and video.get('color_range') == 'pc'
+    return (video.get('codec_name') == 'h264' and (pixel_format == 'yuv420p' or full_range)
             and video.get('profile') in ('Baseline', 'Constrained Baseline', 'Main', 'High')
             and video.get('field_order', 'progressive') in ('progressive', 'unknown')
             and not is_hdr(video))

@@ -1,16 +1,16 @@
 [project]
 name = "video-downloader-helper"
-version = "0.13.8"
+version = "0.13.12"
 description = "Local Abomination81 Toolkit helper · Built by abomination81"
 authors = [{ name = "Abomination81" }]
 requires-python = ">=3.11"
 dependencies = [
-    "yt-dlp[default,curl-cffi]>=2026.8.19",
+    "yt-dlp[default,curl-cffi]>=2026.12.6",
     "pydantic>=2.11,<3",
-    "av>=16,<19",
+    "av>=18.1.1,<19",
     "pillow>=12,<14",
     "lxml>=6,<7",
-    "cryptography>=46,<48",
+    "cryptography>=50,<51",
 ]
 
 [project.optional-dependencies]

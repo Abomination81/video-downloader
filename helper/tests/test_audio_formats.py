@@ -142,6 +142,16 @@ def test_expiry_binding_kind_and_changed_formats_fail_without_substitution(isola
     with pytest.raises(MediaError): formats.status(job)
 
 
+def test_crashed_format_worker_stops_polling_without_opening_history(isolated_app):
+    job, _ = store.create(str(uuid.uuid4()), 'Format inspection', 'probe')
+    with store.connection() as db:
+        db.execute("UPDATE jobs SET updated=? WHERE id=?", (time.time() - 100, job))
+    with pytest.raises(MediaError) as caught:
+        formats.status(job)
+    assert caught.value.code == 'format_check_failed'
+    assert not store.busy()
+
+
 def test_probe_pool_is_hidden_and_blocks_updates(isolated_app):
     assert not store.busy()
     for _ in range(2): store.create(str(uuid.uuid4()), 'Format inspection', 'probe')

@@ -18,7 +18,7 @@ from urllib.parse import quote
 
 from . import store
 from .config import EXTENSION_ID, app_dir, private_dir
-from .media import MediaError, clear_source_attributes
+from .media import Cancelled, MediaError, clear_source_attributes
 
 
 def directory(job_id):
@@ -34,7 +34,14 @@ def digest(path):
 
 def receipt(job_id):
     try:
-        return json.loads((directory(job_id) / "receipt.json").read_text())
+        path = directory(job_id) / "receipt.json"
+        if path.stat().st_size > 65536: raise ValueError()
+        info = json.loads(path.read_text())
+        if not isinstance(info, dict) or not isinstance(info.get("filename"), str):
+            raise ValueError()
+        if "final_path" in info and not isinstance(info["final_path"], str):
+            raise ValueError()
+        return info
     except (OSError, ValueError):
         raise MediaError("file_missing", "The prepared file is no longer available. Start the download again.") from None
 
@@ -46,12 +53,25 @@ def write_receipt(job_id, value):
     temporary.replace(folder / "receipt.json")
 
 
-def prepared_file(job_id):
-    info = receipt(job_id)
+def prepared_file(job_id, info=None):
+    if info is None: info = receipt(job_id)
     name = info.get("prepared_name", "clean.mp4")
-    if not re.fullmatch(r"clean\.(?:mp4|mp3|jpg|png|webp|gif|tiff|avif|heic|heif|jxl|svg)", name):
+    if not isinstance(name, str) or not re.fullmatch(r"clean\.(?:mp4|mp3|jpg|png|webp|gif|tiff|avif|heic|heif|jxl|svg)", name):
         raise MediaError("file_missing", "The prepared file could not be found safely.")
     return directory(job_id) / name
+
+
+def check_prepared(job_id):
+    info = receipt(job_id)
+    path = prepared_file(job_id, info)
+    if (not isinstance(info.get("sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", info["sha256"])
+            or type(info.get("size")) is not int or info["size"] <= 0
+            or not re.fullmatch(r"(?:Video|Audio|Image) [\d -]+ [a-f0-9]{6}" + re.escape(path.suffix), info["filename"])
+            or not isinstance(info.get("detail", ""), (str, type(None)))
+            or not isinstance(info.get("mime", ""), str) or any(c in info.get("mime", "") for c in "\r\n")
+            or path.is_symlink() or not path.is_file() or path.stat().st_size != info["size"]):
+        raise MediaError("file_missing", "The prepared file could not be verified.")
+    return info
 
 
 def has_prepared(job_id):
@@ -65,6 +85,10 @@ def stage(job_id, target, filename, detail=None, mime="video/mp4"):
     name = "clean" + Path(filename).suffix
     target.replace(folder / name)
     write_receipt(job_id, {"filename": filename, "sha256": checksum, "size": size, "created": time.time(), "detail": detail, "mime": mime, "prepared_name": name})
+    if not store.transition(job_id, store.WORKING, unless_cancelled=True, state="ready",
+                            filename=filename, progress=100, detail=detail, error=None, pid=None):
+        discard(job_id)
+        raise Cancelled()
 
 
 def final_file(job_id):
@@ -89,9 +113,16 @@ def prune():
     _last_prune = now
     for folder in (app_dir() / "ready").glob("*"):
         if not folder.is_dir() or folder.is_symlink() or not re.fullmatch(r"[0-9a-f]{32}", folder.name): continue
-        age = now - folder.stat().st_mtime
+        try: age = now - folder.stat().st_mtime
+        except FileNotFoundError: continue
         if has_prepared(folder.name) and age > 7 * 86400:
-            store.update(folder.name, state="error", error="The prepared file expired after seven days. Start the download again.", detail="save_expired")
+            job = store.get(folder.name)
+            if job and job["state"] == "done":
+                try: prepared_file(folder.name).unlink(missing_ok=True)
+                except (MediaError, OSError): pass
+                continue
+            if job and not store.transition(folder.name, ("ready", "error", "interrupted", "cancelled"), state="error", error="The prepared file expired after seven days. Start the download again.", detail="save_expired"):
+                continue
             discard(folder.name)
         elif age > 30 * 86400:
             discard(folder.name)
@@ -219,8 +250,9 @@ def spawn(mode, job_id, data=None, stdout=subprocess.DEVNULL, stderr=subprocess.
 
 def prepare(job_id):
     job = store.get(job_id)
-    if not job or job["state"] not in ("ready", "error") or not has_prepared(job_id):
+    if not job or not (job["state"] == "ready" or (job["state"] == "error" and job["detail"] in store.SAVE_ERRORS)):
         raise MediaError("file_not_ready", "The file is not ready to save with Chrome.")
+    info = check_prepared(job_id)
     process = spawn("serve", job_id, stdout=subprocess.PIPE)
     result = queue.Queue(maxsize=1)
     threading.Thread(target=lambda: result.put(process.stdout.readline(2048)), daemon=True).start()
@@ -231,7 +263,10 @@ def prepare(job_id):
         value = json.loads(line)
         if not isinstance(value.get("url"), str) or not value["url"].startswith("http://127.0.0.1:"):
             raise ValueError()
-        store.update(job_id, state="ready", error=None, detail=receipt(job_id).get("detail"))
+        if not store.transition(job_id, (job["state"],), unless_cancelled=True, state="ready",
+                                error=None, detail=info.get("detail"), pid=process.pid):
+            process.terminate()
+            raise MediaError("file_not_ready", "This file is no longer waiting for Chrome.")
         return value
     except (queue.Empty, ValueError, KeyError):
         process.terminate()
@@ -257,7 +292,9 @@ def start_finish(job_id, value):
     if not job or job["state"] != "ready":
         raise MediaError("file_not_ready", "This file is no longer waiting for Chrome.")
     path = validate_destination(job_id, value)
-    store.update(job_id, state="finalizing")
+    if not store.transition(job_id, ("ready",), unless_cancelled=True, state="finalizing"):
+        if (store.get(job_id) or {}).get("state") in ("finalizing", "done"): return {}
+        raise MediaError("file_not_ready", "This file is no longer waiting for Chrome.")
     try:
         spawn("finish", job_id, {"path": str(path)})
     except OSError:
@@ -282,7 +319,9 @@ def finish(job_id, value):
         info["final_path"] = str(path)
         write_receipt(job_id, info)
         store.update(job_id, state="done", filename=path.name, progress=100, error=None, detail=info.get("detail"))
-        prepared_file(job_id).unlink(missing_ok=True)
+        # Chrome may still have the private copy open on Windows.
+        try: prepared_file(job_id, info).unlink(missing_ok=True)
+        except OSError: pass
     except MediaError as error:
         store.update(job_id, state="error", error=error.message, detail="unverified_transfer")
     except Exception:
@@ -300,11 +339,18 @@ def main():
     if mode == "serve":
         with TransferServer(job_id, secrets.token_urlsafe(32)) as server:
             print(json.dumps({"url": f"http://127.0.0.1:{server.server_port}{server.route}", "filename": server.info["filename"]}), flush=True)
-            while time.monotonic() < server.deadline and server.file.exists(): server.handle_request()
+            while time.monotonic() < server.deadline and server.file.exists():
+                server.handle_request()
+                if not server.file.exists(): break
+                # A retry starts a new server. Keep the verified bytes for it,
+                # but stop listening on the old address after a pause or retry.
+                job = store.get(job_id)
+                if not job or job["state"] != "ready" or job["pid"] != os.getpid(): break
     elif mode == "finish":
         data = sys.stdin.buffer.read(8193)
         if len(data) > 8192: raise SystemExit(1)
-        finish(job_id, json.loads(data)["path"])
+        with store.worker_lease(job_id, finishing=True):
+            finish(job_id, json.loads(data)["path"])
 
 
 if __name__ == "__main__": main()

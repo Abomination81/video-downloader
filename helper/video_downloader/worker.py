@@ -2,6 +2,7 @@ import http.cookiejar
 import json
 import os
 import random
+import re
 import shutil
 import sys
 import threading
@@ -72,11 +73,33 @@ def cookie_jar(cookies):
     return jar
 
 
+def is_youtube_page(source):
+    host = urlsplit(source.url).hostname or ""
+    return source.kind == "page" and (host in ("youtube.com", "youtu.be") or host.endswith(".youtube.com"))
+
+
+def retry_public_extraction(source, message):
+    if source.kind != "page":
+        return False
+    host = (urlsplit(source.url).hostname or "").lower()
+    text = message.lower()
+    if any(word in text for word in ("drm", "private", "protected", "members-only", "sign in", "login", "age-restricted", "geo-restricted", "unauthorized")):
+        return False
+    if host == "facebook.com" or host.endswith(".facebook.com"):
+        return "cannot parse data" in text
+    if host in ("x.com", "twitter.com") or host.endswith((".x.com", ".twitter.com")):
+        return bool(re.search(r"/status/\d+", urlsplit(source.url).path)) and "http error 404" in text
+    if is_youtube_page(source):
+        return any(reason in text for reason in (
+            "requested format is not available", "no video formats", "only images are available",
+            "signature extraction failed", "n challenge solving failed", "this video is unavailable",
+        ))
+    return False
+
+
 @contextmanager
 def extracted_source(options, source, cookies, cancelled):
-    """Retry Facebook's logged-in parse failure once using a fresh public session."""
-    host = urlsplit(source.url).hostname or ""
-    facebook = source.kind == "page" and (host == "facebook.com" or host.endswith(".facebook.com"))
+    """Retry a failed site-specific lookup once without its stale session."""
     for public in (False, True):
         if cancelled():
             raise Cancelled()
@@ -95,9 +118,15 @@ def extracted_source(options, source, cookies, cancelled):
             try:
                 info = ydl.extract_info(source.url, download=False)
             except yt_dlp.utils.DownloadError as error:
-                if not public and facebook and cookies and "cannot parse data" in str(error).lower():
+                if not public and cookies and retry_public_extraction(source, str(error)):
                     continue
                 raise
+            if (not public and cookies and options.get("ignore_no_formats_error")
+                    and info and info.get("_type", "video") == "video"
+                    and not info.get("is_live") and not info.get("has_drm")
+                    and not info.get("formats") and not info.get("url")
+                    and is_youtube_page(source)):
+                continue
             if cancelled():
                 raise Cancelled()
             # Download failures raised by the caller must not trigger extraction retries.
@@ -105,14 +134,24 @@ def extracted_source(options, source, cookies, cancelled):
             return
 
 
-def classify_download_error(error) -> MediaError:
+def classify_download_error(error, source=None) -> MediaError:
     # Only inspect internally; do not store or return raw messages containing URLs.
     text = str(error).lower()
     if any(word in text for word in ("drm", "protected content", "encrypted media")):
         return MediaError("drm", "This video is protected by DRM and cannot be downloaded by this extension.")
-    if any(word in text for word in ("sign in", "login", "cookies", "403", "401", "authentication")):
+    if any(word in text for word in ("sign in", "login", "cookies", "http error 403", "http error 401", "authentication")):
         return MediaError("session_required", "The site refused the download. Keep the video playing, check that site sessions are enabled, and try again.")
-    if "404" in text or "expired" in text:
+    if "http error 429" in text or "too many requests" in text:
+        return MediaError("rate_limited", "The site temporarily limited requests. Wait before trying again.")
+    if any(word in text for word in ("timed out", "connection reset", "failed to resolve", "network is unreachable")):
+        return MediaError("network_error", "The helper could not reach the video server. Check your connection and try again.")
+    if "http error 404" in text and source and source.kind == "page":
+        return MediaError("page_unavailable", "The site could not find this post. Open the original post and try again.")
+    if any(word in text for word in ("requested format is not available", "no video formats", "only images are available", "challenge solving failed", "signature extraction failed")):
+        return MediaError("formats_unavailable", "The site returned no playable video formats. Open the original video and select Choose format to check again.")
+    if "video is unavailable" in text or "video unavailable" in text:
+        return MediaError("video_unavailable", "The site reported that this video is unavailable. Check whether the original video still plays.")
+    if "http error 404" in text or "http error 410" in text or "expired" in text:
         return MediaError("source_expired", "The video address has expired. Reload the page, play the video, and try again.")
     return MediaError("unsupported_source", "No downloadable video was found. Play the video first, then try the toolbar button or another source in the list.")
 
@@ -135,7 +174,10 @@ def download(request: Start, job_id: str, directory: Path, cancelled):
     last_error = MediaError("unsupported_source", "No downloadable video was found on this page.")
     for index, source in enumerate(request.sources):
         if selection and index != selection['sourceIndex']: continue
-        for impersonate in (False, True):
+        impersonate = False
+        previous_media = None
+        for attempt in range(2):
+            resolved = False
             if cancelled():
                 raise Cancelled()
             work = private_dir(directory / str(index))
@@ -148,6 +190,11 @@ def download(request: Start, job_id: str, directory: Path, cancelled):
                 with extracted_source(options, source, request.cookies, cancelled) as (ydl, info):
                     info = formats.single(info, source)
                     if selection: formats.validate(selection, info)
+                    media_id = formats.identity(info)
+                    if previous_media is not None and media_id != previous_media:
+                        raise MediaError("source_changed", "The page now shows a different video. Select the video again.")
+                    previous_media = media_id
+                    resolved = True
                     title = str(info.get("title") or request.title).replace("\x00", "")[:300]
                     store.update(job_id, title=title, state="downloading")
                     ydl.process_info(info)
@@ -158,19 +205,22 @@ def download(request: Start, job_id: str, directory: Path, cancelled):
             except Cancelled:
                 raise
             except MediaError as error:
-                if selection or error.code in ("live_stream", "drm", "ambiguous_video", "download_incomplete"):
+                if selection or error.code in ("live_stream", "drm", "ambiguous_video", "download_incomplete", "source_changed"):
                     raise
                 last_error = error
             except yt_dlp.utils.DownloadError as error:
                 if cancelled():
                     raise Cancelled() from error
-                last_error = classify_download_error(error)
+                last_error = classify_download_error(error, None if resolved else source)
                 if selection and 'requested format' in str(error).lower(): raise formats.expired() from None
                 if last_error.code == "drm":
                     raise last_error from error
-                # A maintained browser transport can recover fingerprint refusals.
-                # This retains certificate verification and the same scoped session.
-                if not impersonate and "403" in str(error):
+                # A page may still resolve even though its signed stream expired.
+                # Start a fresh transfer so bytes from different URLs never mix.
+                expired_stream = resolved and source.kind == "page" and last_error.code == "source_expired"
+                impersonate = "http error 403" in str(error).lower()
+                if attempt == 0 and (expired_stream or impersonate):
+                    shutil.rmtree(work)
                     continue
             finally:
                 if cancelled():
@@ -190,7 +240,7 @@ def run_job(request: Start | CleanImage, job_id: str):
             job = store.get(job_id)
             if not job or job["cancel_requested"]:
                 cancel.set()
-            store.update(job_id, pid=os.getpid())
+            store.transition(job_id, store.WORKING, pid=os.getpid())
     store.update(job_id, state="resolving", pid=os.getpid())
     thread = threading.Thread(target=heartbeat, daemon=True)
     thread.start()
@@ -254,7 +304,7 @@ def save(request, job_id, target, filename, detail, mime, cancelled):
         staging = final.with_suffix(final.suffix + '.partial')
         try: publish(target, staging, final, cancelled)
         finally: staging.unlink(missing_ok=True)
-    store.update(job_id, state='ready' if request.browserDownload else 'done', filename=filename, progress=100, detail=detail)
+        store.update(job_id, state='done', filename=filename, progress=100, detail=detail)
 
 
 def publish(target, staging, final, cancelled):
@@ -277,7 +327,8 @@ def main():
     import json
     payload = json.loads(raw)
     request = CleanImage.model_validate(payload) if payload.get("type") == "clean-image" else Start.model_validate(payload)
-    run_job(request, sys.argv[1])
+    with store.worker_lease(sys.argv[1]):
+        run_job(request, sys.argv[1])
 
 
 def re_job_id(value):

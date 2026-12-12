@@ -68,7 +68,7 @@ def launch(request: Start | CleanImage | Inspect):
         title = "Format inspection" if request.type == "inspect" else ("Image: " + Path(request.path).name)[:300] if request.type == "clean-image" else request.title
         job_id, created = store.create(request.requestId, title, "probe" if request.type == "inspect" else "cleanup" if request.type == "clean-image" else "download")
     except ValueError as error:
-        message = "Two format checks are already running. Wait for one to finish." if request.type == "inspect" else "Three downloads are already running. Wait for one to finish."
+        message = {"inspect": "Two format checks are already running.", "clean-image": "Two image cleanups are already running."}.get(request.type, "Three downloads are already running.") + " Wait for one to finish."
         raise PublicError("queue_full", message) from error
     if created:
         flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS if os.name == "nt" else 0
@@ -113,35 +113,37 @@ def handle(raw):
         delivery.prune()
         jobs = store.list_jobs()
         for job in jobs:
-            if job["state"] == "interrupted" and delivery.has_prepared(job["id"]):
-                try:
-                    info = delivery.receipt(job["id"])
-                    store.update(job["id"], state="ready", error=None, filename=info["filename"])
-                    job.update(state="ready", error=None, filename=info["filename"])
-                except (MediaError, KeyError):
-                    message = "The prepared file was interrupted before it could be verified. Start this download again."
-                    store.update(job["id"], state="error", error=message, detail="save_incomplete")
-                    job.update(state="error", error=message, detail="save_incomplete")
+            state = job["state"]
+            retryable = state == "error" and job["detail"] in store.SAVE_ERRORS
+            interrupted = state == "interrupted" and delivery.has_prepared(job["id"])
+            if state != "ready" and not retryable and not interrupted: continue
+            try:
+                info = delivery.check_prepared(job["id"])
+                if not interrupted: continue
+                changes = dict(state="ready", error=None, filename=info["filename"], detail=info.get("detail"))
+            except (MediaError, OSError):
+                changes = dict(state="error", error="The prepared file is missing or incomplete. Start this download again.", detail="save_incomplete")
+            if store.transition(job["id"], (state,), unless_cancelled=True, **changes):
+                job.update(changes)
         return {"jobs": jobs}
     if request.type == "clear":
-        for job in store.list_jobs():
-            if job["state"] in store.TERMINAL: delivery.discard(job["id"])
-        store.clear()
+        for job_id in store.clear():
+            delivery.discard(job_id)
         return {}
     job = store.get(request.jobId)
     if not job:
         raise PublicError("job_missing", "This download is no longer in the history.")
+    if request.type == "pause-save":
+        store.pause_save(request.jobId)
+        return {}
     if request.type == "prepare": return delivery.prepare(request.jobId)
     if request.type == "finish": return delivery.start_finish(request.jobId, request.path)
     if request.type == "cancel":
-        if job["state"] == "finalizing":
+        action = store.cancel(request.jobId)
+        if action == "finalizing":
             raise PublicError("already_saved", "Chrome has saved this file. Its final metadata check is finishing.")
-        if job["state"] == "ready" or (job["state"] == "error" and delivery.has_prepared(request.jobId)):
+        if action == "discard":
             delivery.discard(request.jobId)
-            store.update(request.jobId, state="cancelled")
-            return {}
-        if job["state"] in store.ACTIVE:
-            store.update(request.jobId, cancel_requested=1)
         return {}
     if request.type == "reveal":
         filename = job["filename"]

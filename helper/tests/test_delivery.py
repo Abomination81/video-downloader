@@ -20,7 +20,6 @@ def ready_file(app, data=b"verified test payload"):
     source.write_bytes(data)
     name = f"Video 2026-10-30 12-00-00 {job[:6]}.mp4"
     delivery.stage(job, source, name)
-    store.update(job, state="ready", filename=name)
     return job, name
 
 
@@ -55,6 +54,28 @@ def test_transfer_is_private_range_capable_and_rejects_untrusted_requests(isolat
         finally:
             server.shutdown()
             thread.join()
+
+
+def test_failed_saves_release_slots_and_keep_prepared_files(isolated_app):
+    jobs = [ready_file(isolated_app)[0] for _ in range(3)]
+    with pytest.raises(ValueError, match="queue_full"):
+        store.create(str(uuid.uuid4()), "Fourth video")
+    for job in jobs:
+        assert handle({"id": "pause", "type": "pause-save", "jobId": job}) == {}
+        assert store.get(job)["detail"] == "chrome_save_failed"
+        assert delivery.has_prepared(job)
+    assert not store.busy()
+    for _ in range(51):
+        finished, _ = store.create(str(uuid.uuid4()), "Completed video")
+        store.update(finished, state="done")
+    assert {job["id"] for job in store.list_jobs()[:3]} == set(jobs)
+    assert handle({"id": "clear", "type": "clear"}) == {}
+    assert store.get(finished) is None
+    assert all(store.get(job) and delivery.has_prepared(job) for job in jobs)
+    assert store.create(str(uuid.uuid4()), "Fourth video")[1]
+    store.update(jobs[0], state="finalizing")
+    handle({"id": "late", "type": "pause-save", "jobId": jobs[0]})
+    assert store.get(jobs[0])["state"] == "finalizing"
 
 
 def test_finish_verifies_exact_bytes_and_accepts_chromes_collision_suffix(isolated_app, tmp_path):
@@ -171,3 +192,115 @@ def test_loopback_transfer_never_depends_on_reverse_dns(isolated_app, monkeypatc
     with delivery.TransferServer(job, 'test-token') as server:
         assert server.server_name == '127.0.0.1'
         assert server.server_port > 0
+
+
+def test_replaced_and_paused_transfer_servers_exit_without_losing_copy(isolated_app, monkeypatch):
+    job, _ = ready_file(isolated_app)
+    processes = []
+    spawn = delivery.spawn
+    def observe(*args, **kwargs):
+        process = spawn(*args, **kwargs)
+        processes.append(process)
+        return process
+    monkeypatch.setattr(delivery, "spawn", observe)
+    try:
+        delivery.prepare(job)
+        delivery.prepare(job)
+        assert processes[0].wait(timeout=4) == 0
+        assert processes[1].poll() is None
+        store.pause_save(job)
+        assert processes[1].wait(timeout=4) == 0
+        assert delivery.prepared_file(job).read_bytes() == b"verified test payload"
+    finally:
+        for process in processes:
+            if process.poll() is None: process.terminate()
+            process.wait(timeout=5)
+
+
+def test_cancel_during_checksum_does_not_leave_a_ready_job(isolated_app, monkeypatch):
+    from video_downloader.worker import save
+    from video_downloader.media import Cancelled
+    request = Start(id="start", type="start", requestId=str(uuid.uuid4()), browserDownload=True,
+                    sources=[{"url": "https://example.org/clip.mp4", "kind": "file"}])
+    job, _ = store.create(request.requestId, "Video")
+    store.update(job, state="verifying")
+    source = isolated_app / "test.mp4"
+    source.write_bytes(b"file")
+    digest = delivery.digest
+    def cancel_during_digest(path):
+        handle({"id": "cancel", "type": "cancel", "jobId": job})
+        return digest(path)
+    monkeypatch.setattr(delivery, "digest", cancel_during_digest)
+    with pytest.raises(Cancelled):
+        save(request, job, source, "Video.mp4", "video", "video/mp4", lambda: False)
+    assert store.get(job)["state"] != "ready"
+    assert not delivery.has_prepared(job)
+
+
+@pytest.mark.parametrize("bad", ["[]", "null", "{}", '{"prepared_name":42}', "not json"])
+def test_broken_receipt_does_not_block_other_jobs(isolated_app, bad, monkeypatch):
+    job, _ = ready_file(isolated_app)
+    other, _ = ready_file(isolated_app)
+    (delivery.directory(job) / "receipt.json").write_text(bad)
+    monkeypatch.setattr(delivery, "_last_prune", 0)
+    jobs = {row["id"]: row for row in handle({"id": "jobs", "type": "jobs"})["jobs"]}
+    assert jobs[job]["detail"] == "save_incomplete"
+    assert jobs[other]["state"] == "ready"
+    assert (delivery.directory(job) / "clean.mp4").exists()
+
+
+def test_lost_staged_file_releases_slot(isolated_app):
+    job, _ = ready_file(isolated_app)
+    delivery.prepared_file(job).unlink()
+    row = handle({"id": "jobs", "type": "jobs"})["jobs"][0]
+    assert row["state"] == "error" and row["detail"] == "save_incomplete"
+    assert not store.busy()
+
+
+def test_cleanup_failure_after_verified_save_cannot_undo_success(isolated_app, tmp_path, monkeypatch):
+    job, name = ready_file(isolated_app)
+    staged = delivery.prepared_file(job)
+    destination = tmp_path / name
+    shutil.copyfile(staged, destination)
+    unlink = Path.unlink
+    def busy_file(self, *args, **kwargs):
+        if self == staged: raise PermissionError("File still in use")
+        return unlink(self, *args, **kwargs)
+    monkeypatch.setattr(Path, "unlink", busy_file)
+    delivery.finish(job, str(destination))
+    assert store.get(job)["state"] == "done"
+    assert delivery.final_file(job) == destination
+
+
+def test_finalization_and_cancel_are_mutually_exclusive(isolated_app, tmp_path, monkeypatch):
+    job, name = ready_file(isolated_app)
+    destination = tmp_path / name
+    shutil.copyfile(delivery.prepared_file(job), destination)
+    validate = delivery.validate_destination
+    launches = []
+    def cancel_after_validation(*args):
+        path = validate(*args)
+        handle({"id": "cancel", "type": "cancel", "jobId": job})
+        return path
+    monkeypatch.setattr(delivery, "validate_destination", cancel_after_validation)
+    monkeypatch.setattr(delivery, "spawn", lambda *args: launches.append(args))
+    with pytest.raises(MediaError):
+        delivery.start_finish(job, str(destination))
+    assert not launches
+    assert store.get(job)["state"] == "cancelled"
+    assert destination.read_bytes() == b"verified test payload"
+
+
+@pytest.mark.parametrize("state", ["downloading", "resolving", "finalizing"])
+def test_sleep_does_not_interrupt_a_live_worker_but_a_crash_does(isolated_app, state):
+    job, _ = store.create(str(uuid.uuid4()), "Video")
+    with store.worker_lease(job, finishing=state == "finalizing"):
+        store.update(job, state=state)
+        with store.connection() as connection:
+            connection.execute("UPDATE jobs SET updated=? WHERE id=?", (time.time() - 3600, job))
+        other, _ = store.create(str(uuid.uuid4()), "Video")
+        assert store.busy()
+        assert store.get(job)["state"] == state
+        store.update(other, state="cancelled")
+    assert not store.busy()
+    assert store.get(job)["state"] == "interrupted"

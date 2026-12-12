@@ -107,6 +107,9 @@ def read(probe_id):
 
 def status(probe_id):
     job = store.get(probe_id)
+    if job and job["state"] in store.WORKING and time.time() - job["updated"] > store.STALE_AFTER:
+        store.list_jobs()
+        job = store.get(probe_id)
     if not job: raise expired()
     if job["state"] == "done": return {"state": "done", "options": read(probe_id)["options"]}
     if job["state"] in store.TERMINAL: raise MediaError("format_check_failed", job["error"] or "The format check was cancelled. Choose format to try again.")
@@ -174,9 +177,9 @@ def run_probe(request, job_id, hard_exit=False):
                     store.update(job_id, state="done")
                     return
                 except yt_dlp.utils.DownloadError as caught:
-                    error = classify_download_error(caught)
+                    error = classify_download_error(caught, source)
                     if error.code == "drm": raise error
-                    if not impersonate and "403" in str(caught): continue
+                    if not impersonate and "http error 403" in str(caught).lower(): continue
                 except MediaError as caught:
                     if caught.code in ('drm', 'live_stream', 'ambiguous_video'): raise
                     error = caught
@@ -196,7 +199,8 @@ def main():
     if len(sys.argv) != 2 or not re.fullmatch(r"[0-9a-f]{32}", sys.argv[1]): raise SystemExit(1)
     raw = sys.stdin.buffer.read(1024 * 1024 + 1)
     if len(raw) > 1024 * 1024: raise SystemExit(1)
-    run_probe(Inspect.model_validate_json(raw), sys.argv[1], hard_exit=True)
+    with store.worker_lease(sys.argv[1]):
+        run_probe(Inspect.model_validate_json(raw), sys.argv[1], hard_exit=True)
 
 
 if __name__ == "__main__": main()

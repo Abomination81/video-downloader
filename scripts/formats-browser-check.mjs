@@ -97,14 +97,33 @@ try {
     }
     return items[0];
   };
+  await seed({ ...candidate, protected: true }, 'formats');
+  const failedProbe = await popup();
+  await failedProbe.waitForFunction(() => document.querySelector('#notice').textContent.includes('protected by DRM'));
+  await failedProbe.waitForFunction(() => document.querySelector('#helper-status').dataset.ready === 'true');
+  assert.equal(await failedProbe.locator('#download').isEnabled(), true);
+  await failedProbe.close();
+  await seed(candidate, 'video');
+  const previousSelection = await popup();
+  await previousSelection.getByRole('button', { name: 'Use current tab' }).click();
+  await previousSelection.locator('#saved-source').waitFor({ state: 'hidden' });
+  assert.equal(await previousSelection.locator('#choices').isHidden(), true);
+  assert.deepEqual(await worker.evaluate(() => chrome.storage.session.get(['choices', 'formatPicker'])), {});
+  await previousSelection.close();
   await seed(candidate, 'formats');
   let page = await popup(); await page.locator('#format-picker').waitFor({ state: 'visible' }); await page.close();
   page = await popup(); await page.waitForFunction(() => !document.querySelector('#format-download').disabled);
   assert.equal(await page.locator('#output-format').inputValue(), 'compatible'); assert.equal(await page.locator('#source-format').inputValue(), '');
   const low = await page.locator('#source-format option').evaluateAll(options => options.find(o => o.textContent.includes('160 × 90'))?.value);
   assert.ok(low); await page.locator('#source-format').selectOption(low);
+  await page.waitForFunction(value => chrome.storage.session.get('formatPicker').then(data => data.formatPicker?.choice === value), low);
+  await page.close();
+  page = await popup(); await page.waitForFunction(() => !document.querySelector('#format-download').disabled);
+  assert.equal(await page.locator('#source-format').inputValue(), low);
   await page.screenshot({ path: join(output, 'format-picker.png'), fullPage: true });
   let before = await jobIds(); await page.locator('#format-download').click(); let started = await newJob(before);
+  await page.locator('#download-status').waitFor({ state: 'visible' });
+  assert.ok((await page.locator('#download-status').innerText()).length > 0);
   await page.close(); await sourcePage.close();
   const lowJob = await waitDone(started.id); assert.equal(info((await chromeFile(lowJob)).filename).streams[0].height, 90);
   console.log('PASS picker: retained after close/reopen; exact lower rendition; compatible default; download continues after source and popup close');
@@ -124,6 +143,23 @@ try {
   const defaultJob = await waitDone(defaultStarted.result.jobId); assert.equal(info((await chromeFile(defaultJob)).filename).streams[0].height, 180);
   console.log('PASS audio: default 320 and chosen 128 kbps; one MP3 audio track; no tags/artwork; Chrome download entries; source attributes removed/quarantine retained');
   console.log('PASS default unchanged: highest-resolution compatible MP4');
+  // Recreate the handoff boundary where the helper accepted a start before
+  // Chrome persisted the job ID. Recovery should use the prepared bytes.
+  const orphan = await ui.evaluate(message => chrome.runtime.sendNativeMessage('com.video_downloader.helper', message), {
+    id: 'recovery-check', type: 'start', requestId: crypto.randomUUID(), title: 'Prepared recovery fixture',
+    sources: candidate.sources, browserDownload: true,
+  });
+  assert.equal(orphan.ok, true, JSON.stringify(orphan));
+  page = await popup();
+  const recover = page.getByRole('button', { name: 'Save prepared file' });
+  await recover.waitFor();
+  server.closeAllConnections();
+  await new Promise(resolve => server.close(resolve));
+  await recover.click();
+  const recovered = await waitDone(orphan.result.jobId);
+  assert.equal(info((await chromeFile(recovered)).filename).streams[0].height, 180);
+  await page.close();
+  console.log('PASS prepared-file recovery: one verified Chrome save after the source server closed');
   assert.deepEqual(errors, []);
-  await writeFile(join(output, 'formats-results.json'), JSON.stringify({ defaultMp4: 180, selectedMp4: 90, mp3: [320, 128], nativeChromeEntries: true, closedSourceAndPopup: true, popupResume: true, metadataVerified: true, pageErrors: errors }, null, 2));
-} finally { await context.close(); server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+  await writeFile(join(output, 'formats-results.json'), JSON.stringify({ defaultMp4: 180, selectedMp4: 90, mp3: [320, 128], nativeChromeEntries: true, closedSourceAndPopup: true, popupResume: true, preparedRecovery: true, metadataVerified: true, pageErrors: errors }, null, 2));
+} finally { await context.close(); if (server.listening) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); } }

@@ -22,7 +22,7 @@ const server=createServer({key:await readFile(join(temp,'key')),cert:await readF
 });await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));const port=server.address().port;
 const url=(host,path)=>`https://${host}${host==='imasdk.googleapis.com'?'':':'+port}${path}`;
 const paths=extension;
-const args=[`--load-extension=${paths}`,`--disable-extensions-except=${paths}`,'--no-proxy-server','--autoplay-policy=no-user-gesture-required',`--host-resolver-rules=MAP reader.example 127.0.0.1, MAP paused.example 127.0.0.1, MAP ad.doubleclick.net 127.0.0.1, MAP imasdk.googleapis.com 127.0.0.1:${port}, MAP 10play.com.au 127.0.0.1, MAP zillow.com 127.0.0.1, MAP www.zillow.com 127.0.0.1, MAP loopnet.com 127.0.0.1, MAP www.loopnet.com 127.0.0.1, MAP maps.example 127.0.0.1`];
+const args=[`--load-extension=${paths}`,`--disable-extensions-except=${paths}`,'--no-proxy-server','--autoplay-policy=no-user-gesture-required',`--host-resolver-rules=MAP reader.example 127.0.0.1, MAP paused.example 127.0.0.1, MAP ad.doubleclick.net 127.0.0.1, MAP *.ad.doubleclick.net 127.0.0.1, MAP imasdk.googleapis.com 127.0.0.1:${port}, MAP 10play.com.au 127.0.0.1, MAP zillow.com 127.0.0.1, MAP www.zillow.com 127.0.0.1, MAP loopnet.com 127.0.0.1, MAP www.loopnet.com 127.0.0.1, MAP maps.example 127.0.0.1`];
 const pass=text=>console.log('PASS',text);
 async function launch(){context=await chromium.launchPersistentContext(join(temp,'profile'),{channel:'chromium',headless:true,ignoreHTTPSErrors:true,args});const ui=await context.newPage();await ui.goto(`chrome-extension://${main}/options.html`);const worker=context.serviceWorkers().find(w=>w.url()===`chrome-extension://${main}/background.js`);const protector=worker;const request=async data=>{const reply=await ui.evaluate(data=>chrome.runtime.sendMessage(data),data);assert.equal(reply.ok,true,JSON.stringify(reply));return reply.result;};return{ui,worker,protector,request};}
 try{
@@ -106,8 +106,87 @@ try{
  await dashboard.evaluate(()=>chrome.runtime.sendMessage({what:'setSandboxFilters',text:''}));
  pass('Real custom-filter compilation and clipboard copying share one offscreen slot without races');
  await dashboard.close();
+
+ // Both the strict-block and popup lists match these loopback destinations.
+ const temporary=url('session.ad.doubleclick.net','/article?src=link&n=1');
+ const saved=url('saved.ad.doubleclick.net','/article?src=link&n=2');
+ const other=url('other.ad.doubleclick.net','/article');
+ const warningErrors=[];
+ async function followBlockedLink(destination) {
+  const tab=await context.newPage();
+  tab.on('pageerror',error=>warningErrors.push(error.message));
+  await tab.goto(url('reader.example','/article'));
+  await tab.evaluate(href=>{
+   const link=document.createElement('a');
+   link.textContent='Read article';
+   link.href=href;
+   document.body.prepend(link);
+  },destination);
+  await tab.getByRole('link',{name:'Read article'}).click();
+  await tab.locator('#proceed').waitFor({timeout:5000});
+  assert.equal(new URL(tab.url()).hash.slice(1),destination);
+  await tab.locator('#reason').waitFor({timeout:5000});
+  return tab;
+ }
+ async function verifyDestination(tab,destination) {
+  await tab.waitForURL(destination,{timeout:5000});
+  await tab.locator('#content').waitFor({timeout:5000});
+  assert.equal(await tab.title(),'Playback fixture');
+ }
+ const sessionTab=await followBlockedLink(temporary);
+ // Send one mismatched host through the real handler. Rejection must
+ // leave the warning usable and must not approve the other host.
+ await sessionTab.evaluate(hostname=>{
+  const send=chrome.runtime.sendMessage;
+  chrome.runtime.sendMessage=message=>{
+   if(message.what!=='excludeFromStrictBlock')return send(message);
+   chrome.runtime.sendMessage=send;
+   return send({...message,hostname});
+  };
+ },new URL(other).hostname);
+ await sessionTab.click('#proceed');
+ await sessionTab.locator('#proceedError').waitFor({timeout:5000});
+ assert.equal(await sessionTab.isEnabled('#proceed'),true);
+ assert.equal(await sessionTab.isChecked('#disableWarning'),false);
+ await sessionTab.click('#proceed');
+ await verifyDestination(sessionTab,temporary);
+ const savedTab=await followBlockedLink(saved);
+ await savedTab.locator('label:has(#disableWarning)').click();
+ assert.equal(await savedTab.isChecked('#disableWarning'),true);
+ await savedTab.click('#proceed');
+ await verifyDestination(savedTab,saved);
+ const backTab=await followBlockedLink(other);
+ await backTab.click('#back');
+ await backTab.waitForURL(url('reader.example','/article'));
+ // Detect a delayed window.close() from popup filtering after navigation.
+ assert.equal(sessionTab.isClosed() || savedTab.isClosed(),false);
+ await sessionTab.reload();
+ await verifyDestination(sessionTab,temporary);
+ assert.deepEqual(warningErrors,[]);
+ pass('Proceed opens the selected link with either checkbox state and leaves other hosts blocked');
+
+ const parallel = ['one','two','three','four'].map(site=>url(site+'.ad.doubleclick.net','/article'));
+ const warnings = await Promise.all(parallel.map(followBlockedLink));
+ await Promise.all(warnings.map(tab=>tab.locator('label:has(#disableWarning)').click()));
+ await Promise.all(warnings.map(tab=>tab.locator('#proceed').click()));
+ await Promise.all(warnings.map((tab,index)=>verifyDestination(tab,parallel[index])));
+ const checkRemembered = async () => {
+  const stored = await worker.evaluate(async()=>(await chrome.storage.local.get('excludedStrictBlockHostnames')).excludedStrictBlockHostnames);
+  assert.deepEqual(stored.sort(),[saved,...parallel].map(value=>new URL(value).hostname).sort());
+ };
+ await checkRemembered();
+ pass('Concurrent approvals from four warning tabs all take effect');
+
  await context.close();({ui,worker,protector,request}=await launch());assert.equal((await request({type:'adblock-status'})).level,3);assert.equal((await request({type:'adblock-status',host:'paused.example'})).paused,true);
  for(const host of ['www.zillow.com','www.loopnet.com'])assert.equal((await request({type:'adblock-status',host})).paused,true);
  pass('Complete mode and site exceptions survive a real Chrome restart');
+ await checkRemembered();
+ const remembered=await context.newPage();
+ await remembered.goto(saved);
+ await verifyDestination(remembered,saved);
+ await followBlockedLink(temporary);
+ assert.equal(remembered.isClosed(),false);
+ assert.deepEqual(warningErrors,[]);
+ pass('Only the checked destination opens without a warning after restart');
 }finally{await context?.close();await new Promise(resolve=>server.close(resolve));await rm(temp,{recursive:true,force:true});}
 async function assertEventually(fn){let error;for(let i=0;i<100;i++){try{await fn();return}catch(e){error=e;await new Promise(r=>setTimeout(r,100));}}throw error;}

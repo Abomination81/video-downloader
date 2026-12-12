@@ -91,15 +91,23 @@ export default defineContentScript({
           ancestor = ancestor.parentElement ?? (root instanceof ShadowRoot ? root.host : null);
         }
         let permalink: string | undefined;
+        if (/(^|\.)(x|twitter)\.com$/.test(location.hostname)) {
+          // Feed players often have a blob URL and several unrelated nearby links.
+          const post = video.closest('article');
+          const timestamp = post?.querySelector('a[href*="/status/"] time')?.closest('a');
+          if (timestamp && timestamp.origin === location.origin && /^\/[^/]+\/status\/\d+$/.test(timestamp.pathname)) {
+            permalink = timestamp.origin + timestamp.pathname;
+          }
+        }
         let parent: Element | null = video;
-        for (let i = 0; parent && i < 5; i++, parent = parent.parentElement) {
+        for (let i = 0; !permalink && parent && i < 5; i++, parent = parent.parentElement) {
           const links = [...parent.querySelectorAll<HTMLAnchorElement>('a[href]')].filter((a) => /\/(status|reels?|videos?|shorts?|clips?)\//.test(a.pathname));
           if (links.length === 1) { permalink = links[0]!.href; break; }
         }
         return {
-          id: ids.get(video)!, sources: [...new Set([...playlists, video.currentSrc, video.src, ...[...video.querySelectorAll('source')].map((s) => s.src)].filter(Boolean))].slice(0, 12),
-          ...(permalink ? { permalink } : {}), rect, width: video.videoWidth, height: video.videoHeight,
-          duration: Number.isFinite(video.duration) ? video.duration : 0, currentTime: Number.isFinite(video.currentTime) ? video.currentTime : 0,
+          id: ids.get(video)!, sources: [...new Set([...playlists, video.currentSrc, video.src, ...[...video.querySelectorAll('source')].map((s) => s.src)].filter(url => url && url.length <= 16384))].slice(0, 12),
+          ...(permalink && httpUrl.safeParse(permalink).success ? { permalink } : {}), rect, width: video.videoWidth, height: video.videoHeight,
+          duration: Number.isFinite(video.duration) ? Math.max(0, video.duration) : 0, currentTime: Number.isFinite(video.currentTime) ? Math.max(0, video.currentTime) : 0,
           playing: !video.paused && !video.ended, visible: rect.width > 20 && rect.height > 20 && style.display !== 'none' && style.visibility !== 'hidden',
           protected: video.mediaKeys !== null,
           title: (video.getAttribute('aria-label') || video.title || document.title).slice(0, 300),

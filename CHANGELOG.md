@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.13.12 — Download and navigation reliability, 2026-12-11
+
+- Reconnect after an unresponsive helper. Reuse the original request ID when a start reply gets lost and check Chrome’s existing transfer before retrying a save.
+- Keep active jobs through long gaps between heartbeats. A crashed format check now stops polling. Resolve cancellation and file verification in order, and close superseded local transfer servers.
+- Keep damaged or missing prepared files from blocking other downloads. A failed cleanup of the private copy no longer marks a verified download as failed.
+- Prefer the selected file over unrelated playlists, use request headers from its frame and ignore oversized page elements that could hide the whole player.
+- Save concurrent **Proceed** choices in order. Roll back an exception if Chrome rejects its rule.
+- Recover valid image cleanup jobs from large or damaged queues. Stop submitting jobs when the helper is full and respect the cleanup switch for waiting images.
+
+### Blocked link navigation
+
+- Fix a loop on the Page blocked screen. **Proceed** now opens the link for this browser session. Checking **Don't warn me again about this site** remembers the site across restarts.
+- Show a retry message if Chrome cannot apply the choice. Only the warning for the displayed destination can request its exception.
+
+### Download startup and recovery
+
+- Use the December 6 yt-dlp engine and its matching JavaScript package. Retry failed public lookups on X and YouTube when a saved session returns a missing post or no usable formats.
+- Identify X feed videos by post, retain a page lookup when stream addresses fill the list, and accept verified full-range H.264 video.
+- Show download progress next to the toolbar controls and distinguish expired media, unavailable posts, format failures, rate limits and connection failures.
+- **Save prepared file** recovers a verified local copy when Chrome loses its download record. Failed Chrome saves release their download slots and can be retried.
+- The toolbar identifies restored video selections and adds **Use current tab**. The format picker remembers the selected quality when reopened and retries temporary helper disconnects.
+- Update the helper to cryptography 50.0.2 and PyAV 18.1.1.
+
 ## 0.13.8 — Reddit download repair, 2026-11-14
 
 - Verify actual playable packet counts when MP4 sample-table totals differ, fixing Reddit videos falsely rejected as missing frames. Metadata removal and real missing-content checks remain enforced.

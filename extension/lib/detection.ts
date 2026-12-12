@@ -1,9 +1,13 @@
-import type { Candidate, Rect, Snapshot, Source } from './schema';
+import { httpUrl, type Candidate, type Rect, type Snapshot, type Source } from './schema';
 
-export type Capture = Source & { frameId: number; at: number; contentType: string };
+export type Capture = Source & { frameId: number; at: number; contentType: string; documentId?: string };
 export const contains = (r: Rect, p: { x: number; y: number }) => r.width > 0 && r.height > 0 && p.x >= r.x && p.x <= r.x + r.width && p.y >= r.y && p.y <= r.y + r.height;
 export function isHttp(value: string): boolean {
-  try { const u = new URL(value); return ['http:', 'https:'].includes(u.protocol) && !u.username && !u.password; } catch { return false; }
+  return httpUrl.safeParse(value).success;
+}
+export function referrerHeaders(value: string): Record<string, string> {
+  const url = value.split('#', 1)[0]!;
+  return url.length <= 4096 && isHttp(url) ? { Referer: url } : {};
 }
 export function mediaKind(url: string, contentType = ''): Source['kind'] | undefined {
   if (!isHttp(url)) return;
@@ -26,7 +30,17 @@ export function isVideoPage(url: string) {
 }
 function uniqueSources(sources: Source[]): Source[] {
   const seen = new Set<string>();
-  return sources.filter((s) => { if (!isHttp(s.url) || seen.has(s.url)) return false; seen.add(s.url); return true; }).slice(0, 16).map((s) => ({ url: s.url, kind: s.kind, headers: s.headers, ...(s.entryIndex ? { entryIndex: s.entryIndex } : {}) }));
+  const result: Source[] = [];
+  for (const { url, kind, headers, entryIndex } of sources) {
+    if (seen.has(url) || !httpUrl.safeParse(url).success) continue;
+    seen.add(url);
+    result.push({ url, kind, headers, ...(entryIndex ? { entryIndex } : {}) });
+  }
+  // A page lookup can refresh a signed URL even on a heavily buffered player.
+  const page = result.find((s) => s.kind === 'page');
+  const selected = result.slice(0, 16);
+  if (page && !selected.includes(page)) selected[selected.length - 1] = page;
+  return selected;
 }
 
 /** Map a click through nested frame geometry, even when an overlay receives it. */
@@ -68,7 +82,7 @@ export function discover(snapshots: Snapshot[], captures: Capture[], pageUrl: st
   const points = clickFrames(snapshots, click?.frameId ?? 0, click?.point);
   const results: Candidate[] = [];
   for (const snapshot of snapshots) {
-    const local = captures.filter((c) => c.frameId === snapshot.frameId).sort((a, b) => manifestRank(b.url) - manifestRank(a.url) || b.at - a.at);
+    const local = captures.filter((c) => c.frameId === snapshot.frameId && isHttp(c.url)).sort((a, b) => manifestRank(b.url) - manifestRank(a.url) || b.at - a.at);
     for (const media of snapshot.media) {
       const point = points.get(snapshot.frameId);
       const exact = !!point && contains(media.rect, point);
@@ -79,22 +93,28 @@ export function discover(snapshots: Snapshot[], captures: Capture[], pageUrl: st
         const siblings = snapshot.media.filter((m) => (m.permalink || (isVideoPage(snapshot.url) ? snapshot.url : undefined)) === permalink);
         sources.push({ url: permalink, kind: 'page', headers: {}, ...(siblings.length > 1 ? { entryIndex: siblings.findIndex((m) => m.id === media.id) + 1 } : {}) });
       }
-      // Master playlists take precedence over whichever rendition the player loaded.
-      if (snapshot.media.length === 1) sources.push(...local.filter((c) => c.kind === 'manifest'));
-      for (const url of media.sources.filter(isHttp)) {
-        const captured = captures.find((c) => c.url === url);
-        sources.push(captured ?? { url, kind: mediaKind(url) ?? 'file', headers: { Referer: snapshot.url } });
+      // Unbound manifests can be a different video or a preroll. Prefer
+      // masters for adaptive players, but never substitute one for a direct file.
+      const explicit = media.sources.filter(isHttp);
+      const first = explicit[0];
+      if (snapshot.media.length === 1 && (!first || (local.find(c => c.url === first)?.kind ?? mediaKind(first)) === 'manifest')) {
+        sources.push(...local.filter((c) => c.kind === 'manifest'));
+      }
+      for (const url of explicit) {
+        const captured = local.find((c) => c.url === url);
+        sources.push(captured ?? { url, kind: mediaKind(url) ?? 'file', headers: referrerHeaders(snapshot.url) });
       }
       if (snapshot.media.length === 1 && !sources.length) sources.push(...local);
       // A freshly extracted page can renew an expired signed media address.
       // Keep this last, and avoid guessing an entry on multi-video pages.
       if (snapshot.media.length === 1 && isHttp(snapshot.url)) sources.push({ url: snapshot.url, kind: 'page', headers: {} });
-      if (!sources.length) continue;
+      const selected = uniqueSources(sources);
+      if (!selected.length) continue;
       results.push({
         id: `${snapshot.frameId}:${media.id}`, title: media.title || snapshot.title || 'Video', frameId: snapshot.frameId,
         score: (exact || srcMatch ? 10000 : 0) + (media.playing ? 600 : 0) + (media.visible ? 200 : 0) + (points.has(snapshot.frameId) ? 100 : 0) + Math.min(100, media.rect.width * media.rect.height / 10000),
-        exact: exact || srcMatch, protected: media.protected, sources: uniqueSources(sources),
-        cookieUrls: [...new Set([snapshot.url, pageUrl, ...sources.map((s) => s.url)].filter(isHttp))].slice(0, 16),
+        exact: exact || srcMatch, protected: media.protected, sources: selected,
+        cookieUrls: [...new Set([snapshot.url, pageUrl, ...selected.map((s) => s.url)].filter(isHttp))].slice(0, 16),
         width: media.width, height: media.height,
       });
     }
@@ -119,7 +139,7 @@ export function discover(snapshots: Snapshot[], captures: Capture[], pageUrl: st
   }
   if (click?.srcUrl && isHttp(click.srcUrl) && !results.some((c) => c.sources.some((s) => s.url === click.srcUrl))) {
     results.push({ id: 'native-target', title: 'Selected video', frameId: click.frameId, score: 11000, exact: true, protected: false,
-      sources: [{ url: click.srcUrl, kind: mediaKind(click.srcUrl) ?? 'file', headers: { Referer: pageUrl } }], cookieUrls: [pageUrl, click.srcUrl], width: 0, height: 0 });
+      sources: [{ url: click.srcUrl, kind: mediaKind(click.srcUrl) ?? 'file', headers: referrerHeaders(pageUrl) }], cookieUrls: [pageUrl, click.srcUrl].filter(isHttp), width: 0, height: 0 });
   }
   if (!results.length && isHttp(pageUrl)) {
     results.push({ id: 'page', title: snapshots.find((s) => s.frameId === 0)?.title || 'Video on this page', frameId: 0, score: 0, exact: false, protected: false,

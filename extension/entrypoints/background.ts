@@ -3,7 +3,7 @@ import {protectionStatus} from '../lib/protection-companion';
 import { initializeBrowsing } from '../lib/browsing-background';
 import { initializeOCR } from '../lib/ocr-background';
 import { z } from 'zod';
-import { automaticChoice, discover, isVideoPage, mediaKind, type Capture } from '../lib/detection';
+import { automaticChoice, discover, isVideoPage, mediaKind, referrerHeaders, type Capture } from '../lib/detection';
 import { candidateSchema, cookieSchema, defaults, settingsSchema, snapshotSchema, type Candidate, type Snapshot } from '../lib/schema';
 import { HelperError, native } from '../lib/native';
 import { ChromeDownloads } from '../lib/downloads';
@@ -62,7 +62,21 @@ export default defineBackground(() => {
   function saveCaptures() {
     clearTimeout(flushTimer);
     flushTimer = setTimeout(() => {
-      void chrome.storage.session.set({ captures: Object.fromEntries([...captures].slice(-30)) });
+      // Large signed playlists must leave session space for the user's selection.
+      const saved: Record<number, Capture[]> = {};
+      let budget = 2_000_000;
+      for (const [tabId, values] of [...captures].slice(-30).reverse()) {
+        const recent: Capture[] = [];
+        for (let i = values.length - 1; i >= 0; i--) {
+          const item = values[i]!;
+          const size = JSON.stringify(item).length;
+          if (size > budget) break;
+          budget -= size;
+          recent.push(item);
+        }
+        if (recent.length) saved[tabId] = recent.reverse();
+      }
+      void chrome.storage.session.set({ captures: saved }).catch(() => chrome.storage.session.remove('captures'));
     }, 300);
   }
   async function settings() {
@@ -137,7 +151,7 @@ export default defineBackground(() => {
     if (details.tabId < 0) return;
     const headers: Record<string, string> = {};
     for (const header of details.requestHeaders ?? []) {
-      if (/^(referer|origin|user-agent|accept)$/i.test(header.name) && header.value && header.value.length <= 4096 && !/[\r\n]/.test(header.value)) headers[header.name] = header.value;
+      if (/^(referer|origin|user-agent|accept)$/i.test(header.name) && header.value && header.value.length <= 4096 && !/[\x00-\x1f\x7f]/.test(header.value)) headers[header.name] = header.value;
     }
     requestHeaders.set(details.requestId, headers);
     if (requestHeaders.size > 1000) requestHeaders.delete(requestHeaders.keys().next().value!);
@@ -157,10 +171,10 @@ export default defineBackground(() => {
     }
     const kind = mediaKind(details.url, contentType);
     if (!kind) return;
-    const value: Capture = { url: details.url, kind, headers: requestHeaders.get(details.requestId) ?? {}, frameId: details.frameId, at: Date.now(), contentType };
+    const value: Capture = { url: details.url, kind, headers: requestHeaders.get(details.requestId) ?? {}, frameId: details.frameId, documentId: details.documentId, at: Date.now(), contentType };
     void ready.then(() => {
       const current = captures.get(details.tabId) ?? [];
-      captures.set(details.tabId, [...current.filter((c) => c.url !== value.url && Date.now() - c.at < 20 * 60 * 1000), value].slice(-200));
+      captures.set(details.tabId, [...current.filter((c) => (c.url !== value.url || c.frameId !== value.frameId) && Date.now() - c.at < 20 * 60 * 1000), value].slice(-200));
       saveCaptures();
       void menuPolicy(details.tabId);
     });
@@ -195,7 +209,10 @@ export default defineBackground(() => {
       const raw = await within(chrome.tabs.sendMessage(tabId, { type: 'probe' }, { frameId: frame.frameId }), 1500);
       return { ...snapshotSchema.parse(raw), frameId: frame.frameId, parentFrameId: frame.parentFrameId };
     }));
-    const observed = captured.length ? captured : captures.get(tabId) ?? [];
+    const observed = (captured.length ? captured : captures.get(tabId) ?? []).filter(c => {
+      const frame = frames?.find(frame => frame.frameId === c.frameId);
+      return Date.now() - c.at < 20 * 60 * 1000 && (!c.documentId || !frame?.documentId || frame.documentId === c.documentId);
+    });
     const snapshots = recoverSnapshots(collected.flatMap((r) => r.status === 'fulfilled' ? [r.value] : []), (frames ?? []).slice(0, 100), observed, { url: tab.url, title: tab.title ?? 'Video' }, context);
     const recent = context?.point && Date.now() - context.point.at < 15000;
     const click = clicked || recent ? {
@@ -260,7 +277,7 @@ export default defineBackground(() => {
     }
     const alternatives = selection?.image.sources.map((s) => s.url) ?? (srcUrl && /^https?:/.test(srcUrl) ? [srcUrl] : []);
     if (!alternatives.length && !data) throw new HelperError('image_missing', 'Right-click directly on an image and choose Download photo.');
-    const sources = (data ? [page] : alternatives).slice(0, 16).map((url) => ({ url, kind: 'file' as const, headers: imageHeaders.get(url) ?? { Referer: page, 'User-Agent': navigator.userAgent } }));
+    const sources = (data ? [page] : alternatives).slice(0, 16).map((url) => ({ url, kind: 'file' as const, headers: imageHeaders.get(url) ?? { ...referrerHeaders(page), 'User-Agent': navigator.userAgent } }));
     let cookiePartitionKey: Candidate['cookiePartitionKey'];
     try { const result = await within(chrome.cookies.getPartitionKey({ tabId, frameId }), 1500); if (result.partitionKey.topLevelSite) cookiePartitionKey = { topLevelSite: result.partitionKey.topLevelSite, hasCrossSiteAncestor: result.partitionKey.hasCrossSiteAncestor }; } catch { /* Older Chrome or a closed frame can still use ordinary relevant cookies. */ }
     return start({ id: selection?.image.id ?? 'selected-image', title: selection?.image.title ?? 'Image', frameId, score: 1, exact: true, protected: false, sources, cookieUrls: [...new Set([page, ...alternatives])].slice(0, 16), width: selection?.image.width ?? 0, height: selection?.image.height ?? 0, ...(cookiePartitionKey ? { cookiePartitionKey } : {}) }, crypto.randomUUID(), 'image', data);
@@ -277,7 +294,7 @@ export default defineBackground(() => {
       const page = clicked.frameUrl ?? clicked.pageUrl ?? contexts.get(tabId)?.url;
       if (!httpUrl.safeParse(page).success) throw new HelperError('audio_missing', 'Open the audio player on a website first.');
       const candidate: Candidate = { id: 'native-audio', title: 'Audio', frameId: clicked.frameId ?? 0, score: 1, protected: false, exact: true, width: 0, height: 0,
-        sources: [{ url, kind: 'file', headers: audioHeaders.get(url) ?? { Referer: page! } }], cookieUrls: [...new Set([page!, clicked.pageUrl ?? page!, url])] };
+        sources: [{ url, kind: 'file', headers: audioHeaders.get(url) ?? referrerHeaders(page!) }], cookieUrls: [...new Set([page!, clicked.pageUrl ?? page!, url])] };
       try { const value = await within(chrome.cookies.getPartitionKey({ tabId, frameId: candidate.frameId }), 1000); if (value.partitionKey.topLevelSite) candidate.cookiePartitionKey = { topLevelSite: value.partitionKey.topLevelSite, ...(value.partitionKey.hasCrossSiteAncestor === undefined ? {} : { hasCrossSiteAncestor: value.partitionKey.hasCrossSiteAncestor }) }; } catch { /* Closed players can still use the captured address and relevant ordinary cookies. */ }
       return start(candidate, requestId, 'audio');
     }
@@ -289,7 +306,7 @@ export default defineBackground(() => {
       const file = httpUrl.safeParse(clicked.srcUrl);
       const sources: Candidate['sources'] = [];
       if (isVideoPage(page)) sources.push({ url: page, kind: 'page', headers: {} });
-      if (file.success) sources.push({ url: file.data, kind: mediaKind(file.data) ?? 'file', headers: { Referer: page } });
+      if (file.success) sources.push({ url: file.data, kind: mediaKind(file.data) ?? 'file', headers: referrerHeaders(page) });
       if (!sources.some(s => s.url === page)) sources.push({ url: page, kind: 'page', headers: {} });
       found = [{ id: 'closed-player', title: 'Selected media', frameId: clicked.frameId ?? 0, score: 1, protected: false, exact: true, width: 0, height: 0, sources, cookieUrls: [...new Set([page, clicked.pageUrl!, ...sources.map(s => s.url)])].slice(0, 16) }];
     }

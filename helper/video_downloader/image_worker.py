@@ -121,4 +121,4 @@ def run_image(request, job_id, folder, cancelled):
         staging = final.with_suffix(final.suffix + ".partial")
         try: publish(target, staging, final, cancelled)
         finally: staging.unlink(missing_ok=True)
-    store.update(job_id, state="ready" if request.browserDownload else "done", filename=filename, detail=detail, progress=100)
+        store.update(job_id, state="done", filename=filename, detail=detail, progress=100)
