@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { checkPrinting } from './lib/check-printing.mjs';
 import { mkdtemp, cp, readFile, writeFile, mkdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -30,7 +31,7 @@ try {
   assert.equal((await rpc({type:'screenshot-companion-status'})).result.installed, true);
   const manifest = await worker.evaluate(() => chrome.runtime.getManifest());
   assert.equal(manifest.externally_connectable, undefined);
-  for (const menu of ['download-video','download-audio','save-original-image','save-screenshot','copy-clean-link']) {
+  for (const menu of ['download-video','download-audio','save-original-image','save-screenshot','print-page','copy-clean-link']) {
     await worker.evaluate(id => chrome.contextMenus.update(id, {enabled:true}), menu);
   }
   assert.equal(await worker.evaluate(() => menuHandlers.length), 1);
@@ -81,6 +82,8 @@ try {
   await preview.waitForFunction(()=>document.querySelector('h1')?.textContent?.includes('stopped'));
   assert.equal(await worker.evaluate(()=>vdServices.captureBusy()),false);
   console.log('PASS navigation cancels capture safely without stitching another page');
+  await preview.close();
+  await checkPrinting({context,worker,cdp,id,output,rpc});
 } catch (error) {
   console.error('Capture test state', JSON.stringify(await Promise.all(context.pages().map(async page => ({url:page.url(),body:await page.locator('body').innerText().catch(()=> 'closed')})))));
   throw error;

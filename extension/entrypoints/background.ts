@@ -1,3 +1,4 @@
+import { printFullPage } from '../lib/print-page';
 import { integrated } from '../lib/integrated';
 import {protectionStatus} from '../lib/protection-companion';
 import { initializeBrowsing } from '../lib/browsing-background';
@@ -140,6 +141,7 @@ export default defineBackground(() => {
       chrome.contextMenus.create({ id: 'save-original-image', title: 'Download photo', contexts: ['image'], documentUrlPatterns: ['http://*/*', 'https://*/*'] });
       chrome.contextMenus.create({ id: 'download-audio', title: 'Download audio', contexts: ['page', 'video', 'audio'], documentUrlPatterns: ['http://*/*', 'https://*/*'] });
       chrome.contextMenus.create({ id: 'save-screenshot', title: 'Save full-page screenshot', contexts: ['all'], documentUrlPatterns: ['http://*/*', 'https://*/*'] });
+      chrome.contextMenus.create({ id: 'print-page', title: 'Print full page…', contexts: ['all'], documentUrlPatterns: ['http://*/*', 'https://*/*'] });
       chrome.contextMenus.create({ id: 'copy-clean-link', title: 'Copy clean link', contexts: ['page', 'link'], documentUrlPatterns: ['http://*/*', 'https://*/*'] });
     });
     // Connect pages already open during first installation as well as updates.
@@ -321,6 +323,10 @@ export default defineBackground(() => {
     }
   }
   chrome.contextMenus.onClicked.addListener((info, tab) => {
+    if (info.menuItemId === 'print-page' && tab?.id !== undefined) {
+      void action(() => printFullPage(tab.id!, info.pageUrl)).catch(report);
+      return;
+    }
     if (info.menuItemId === 'save-screenshot' && tab?.id !== undefined) { void integrated().capture(tab, true).catch(report); return; }
     if (info.menuItemId === 'copy-clean-link') { const url = httpUrl.safeParse(info.linkUrl ?? tab?.url); if (url.success) void action(() => copyLink(cleanLink(url.data))).catch(report); return; }
     if (info.menuItemId === 'download-audio' && tab?.id !== undefined) { void action(() => downloadFrom(tab.id!, info, 'audio')).catch(report); return; }
@@ -365,6 +371,7 @@ export default defineBackground(() => {
     // Only our extension pages can start jobs or control the native helper.
     if (sender.id !== chrome.runtime.id || !['popup.html', 'options.html'].some(path => sender.url?.split(/[?#]/)[0] === chrome.runtime.getURL(path))) return;
     const parsed = z.discriminatedUnion('type', [
+      z.object({ type: z.literal('print-page'), tabId: z.number().int().nonnegative() }).strict(),
       z.object({ type: z.literal('capture-page'), tabId: z.number().int().nonnegative() }).strict(),
       z.object({ type: z.literal('find'), tabId: z.number().int().nonnegative() }).strict(),
       z.object({ type: z.literal('start'), candidate: candidateSchema, requestId: z.string().uuid(), options: downloadOptionsSchema.optional() }).strict(),
@@ -386,6 +393,7 @@ export default defineBackground(() => {
       if(request.type==='adblock-status')return ads.status(request.host);
       if(request.type==='adblock-set')return ads.setEnabled(request.enabled);
       if(request.type==='adblock-site')return ads.setSite(request.host,request.paused);
+      if (request.type === 'print-page') { await printFullPage(request.tabId); return { started: true }; }
       if (request.type === 'capture-page') { const tab = await chrome.tabs.get(request.tabId); void integrated().capture(tab).catch(report); return { started: true }; }
       if (request.type === 'screenshot-companion-status') return { installed: true, version: chrome.runtime.getManifest().version };
       if (request.type === 'youtube-protection-status') {const full=await protectionStatus();return full?{installed:true,enabled:full.enabled,version:full.version,engine:'complete'}:{installed:false};}

@@ -8,7 +8,7 @@
 
 ![Abomination81 Toolkit. Video, audio, images, screenshots and browsing tools.](docs/assets/video-downloader-hero.svg)
 
-**Ad protection, media downloads, screenshots and browsing tools in one Chrome extension.** Reject optional cookies, block surprise windows, restore copying, pop out videos and read text from images locally.
+**Print full pages, take screenshots and download media with one Chrome extension for Mac and Windows.** Choose [Print full page…](#print-the-full-page) to include loaded rows inside scrolling panels, then print or save a searchable PDF. The Toolkit also blocks ads and surprise popups, rejects optional cookies and reads text from images locally.
 
 The silent local helper finds the highest-resolution source, saves H.264 video and AAC audio by default, and removes identifying metadata. Compatible tracks are copied; other tracks are converted when needed.
 
@@ -27,6 +27,7 @@ Use **Video-Downloader.zip** from Releases for installation. GitHub's automatic 
 | **Download audio** | Best available audio, up to 320 kbps by default; tags, artwork and chapters removed; native Chrome download entry |
 | **Download photo** | Largest exposed image source, original format and quality, identifying metadata removed |
 | **Save full-page screenshot** | A full-page PNG, or one ZIP of PNG parts for large pages; built into the main extension |
+| **Print full page…** | Opens Chrome’s print preview for the loaded page, including nested scrolling panels. Print to paper or save a searchable PDF. |
 | Video and website ad protection | Full uBlock Origin Lite engine in Complete mode: network filters, player scriptlets, ad-SDK replacements, popup and cosmetic rules; built in |
 | Chrome's **Save image as** | Automatic cleanup of newly saved images, preserving your filename |
 | **Copy clean link** | Recognizable tracking fields removed; functional, signed and login links preserved |
@@ -187,6 +188,16 @@ npm run package
 No cloud service or permanent local server is required. SQLite stores job state, native messaging carries control messages, and a short-lived loopback endpoint transfers only already-clean files to Chrome. Independent workers continue if a popup or tab closes. Pending handoffs and image-cleanup work survive extension worker suspension through persisted IDs and alarms. Interrupted source jobs are marked as such; site credentials are not persisted for retries after a crash.
 
 Research decisions and primary sources are in `docs/RESEARCH.md`. Dependency licenses remain their respective licenses; this repository's original source is MIT licensed.
+
+## Print the full page
+
+1. Load the entries you want. In the Toolkit toolbar or right-click menu, choose **Print full page…**.
+2. Choose a printer or **Save as PDF**. Under **More settings**, turn on **Headers and footers** with default margins to include the date and source URL. Check the last page before saving.
+3. Print, save or cancel. The temporary print layout goes away when preview closes. The normal browser print shortcut is unchanged.
+
+Chrome prints the current tab and keeps regular text selectable. On X Money Activity, the Toolkit keeps a temporary copy of the visible list and its loaded rows so the page can switch themes without losing the entries. The copy stays in the tab until you close the preview.
+
+Some sites unload rows as you scroll or put content inside a separate frame. If the preview is missing entries, try the site’s own export. Text drawn on a canvas may print as an image.
 
 ## Full-page screenshots
 

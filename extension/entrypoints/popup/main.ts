@@ -253,6 +253,7 @@ async function init() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true }); tabId = tab?.id;
   const host=tab?.url&&/^https?:/.test(tab.url)?new URL(tab.url).hostname:undefined;
   if (tabId !== undefined && host) {
+    el<HTMLButtonElement>('#print-page').disabled = false;
     void request({ type: 'browsing-status', tabId }).then(value => {
       const state = z.object({ policy: browsingPolicySchema }).parse(value).policy;
       const pause = el<HTMLButtonElement>('#browsing-pause'); pause.disabled = false;
@@ -310,10 +311,15 @@ el<HTMLButtonElement>('#copy-image-text').onclick = async () => {
   finally { button.disabled = false; }
 };
 
-el<HTMLButtonElement>('#capture-page').onclick = async () => {
-  try {
-    if (tabId === undefined) throw new Error('Open a webpage first.');
-    await request({ type: 'capture-page', tabId });
-    window.close();
-  } catch (error) { notice((error as Error).message); }
-};
+for (const type of ['capture-page', 'print-page'] as const) {
+  const button = el<HTMLButtonElement>('#' + type);
+  button.onclick = async () => {
+    button.disabled = true;
+    try {
+      if (tabId === undefined) throw new Error('Open a webpage first.');
+      await request({ type, tabId });
+      window.close();
+    } catch (error) { notice((error as Error).message); }
+    finally { button.disabled = false; }
+  };
+}

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.13.15 — Full-page printing, 2026-12-16
+
+- Choose **Print full page…** from the toolbar or right-click menu to print loaded rows inside scrolling panels. Chrome opens its regular preview for a printer or Save as PDF.
+- X Money Activity prints in black on white, with date groups and rows kept together where space allows.
+
 ## 0.13.13 — Download and navigation reliability, 2026-12-11
 
 - Preserve the exact end of AAC audio when cleaning MP4 files with FFmpeg 9.1.
